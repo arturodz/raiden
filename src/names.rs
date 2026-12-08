@@ -441,7 +441,6 @@ extern "C" fn heard(
     watch.took_in(root, &events);
 }
 
-/// Where the FSEvents history stood at one moment, so the changes since can be read back later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Since {
     pub history: String,
@@ -501,9 +500,6 @@ fn close(stream: StreamRef) {
     }
 }
 
-/// The folders that changed under the home folder and iCloud Drive since `since`, read
-/// from the FSEvents history, each with whether everything below it must be read again.
-/// `None` when that history cannot be read, so the caller has to look at every file.
 pub fn changed_since(home: &str, since: &Since, within: Duration) -> Option<Vec<(PathBuf, bool)>> {
     let home = real_home(home);
     if since.event == 0 || since.history.is_empty() || since.history != history_of(&home) {
@@ -528,7 +524,6 @@ pub fn changed_since(home: &str, since: &Since, within: Duration) -> Option<Vec<
     unsafe { (*replay).drive_stream = drive_stream };
     let home_runs = run(home_stream);
     if !run(drive_stream) {
-        // ponytail: no iCloud Drive (or no access): the name index blocks it too.
         unsafe { (*replay).done[Root::Drive.at()] = true };
     }
     let started = Instant::now();
@@ -1272,8 +1267,6 @@ mod tests {
         let scratch = Scratch::new("since");
         scratch.file("Notes/old.md");
         let home = scratch.home();
-        // FSEvents numbers a change a moment after it happens; earlier ones may still
-        // land past a stamp taken at once, which only reads them again needlessly.
         std::thread::sleep(Duration::from_secs(3));
         let since = Since::now(&home);
         scratch.file("Documents/new.md");

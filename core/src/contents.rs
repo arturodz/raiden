@@ -750,7 +750,6 @@ impl<B: AsRef<[u8]>> Contents<B> {
         }
     }
 
-    /// The names of the folders directly inside `folder` that hold a file this index knows.
     pub fn folders_in(&self, folder: &Path) -> HashSet<String> {
         let Some(text) = folder.to_str() else {
             return HashSet::new();

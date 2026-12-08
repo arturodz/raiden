@@ -102,7 +102,6 @@ fn since_file(saved_to: &Path) -> PathBuf {
     saved_to.with_extension("since")
 }
 
-/// Where the FSEvents history stood when the saved index began reading files, and when.
 fn read_since(saved_to: &Path) -> Option<(Since, SystemTime)> {
     let text = std::fs::read_to_string(since_file(saved_to)).ok()?;
     let mut lines = text.lines();
@@ -129,8 +128,6 @@ fn build(names: &NameIndex, home: &str, saved_to: &Path) -> std::io::Result<Cont
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
     std::fs::rename(&writing, saved_to)?;
-    // An older stamp left beside a newer index only replays more than needed, so a
-    // failed write here is safe; a missing one means a rebuild on the next launch.
     if let Err(error) = std::fs::write(
         since_file(saved_to),
         format!("{}\n{}\n{at}\n", since.history, since.event),
@@ -164,7 +161,6 @@ impl ContentIndex {
         if let Ok(contents) = open(saved_to) {
             self.replace(contents);
             self.set_phase(Phase::Ready);
-            // A missing or week-old stamp means building once more, which stamps it anew.
             replay = read_since(saved_to)
                 .filter(|(_, at)| at.elapsed().is_ok_and(|age| age < REBUILD_EVERY));
             stale = replay.is_none();
@@ -210,8 +206,6 @@ impl ContentIndex {
                 self.catch_up(names, &folder, below);
             }
             if let Some((since, at)) = replay.take() {
-                // Read again only the folders that changed since the build. When that
-                // history is gone, building again costs less than looking at every file.
                 match changed_since(&self.home, &since, REPLAY_AT_MOST) {
                     Some(changed) => {
                         for (folder, below) in merged_folders(self.widened(changed, at)) {
@@ -254,8 +248,6 @@ impl ContentIndex {
             .is_some_and(|contents| contents.changed_since_built() > REBUILD_AFTER)
     }
 
-    /// The history names only the folder whose entries changed, so a folder inside it that
-    /// was added, renamed or removed while Raiden was closed is read again whole.
     fn widened(&self, changed: Vec<(PathBuf, bool)>, since: SystemTime) -> Vec<(PathBuf, bool)> {
         use std::os::unix::fs::MetadataExt as _;
         let contents = self.contents.read().unwrap_or_else(PoisonError::into_inner);
@@ -276,8 +268,6 @@ impl ContentIndex {
                     let Ok(found) = entry.metadata() else {
                         continue;
                     };
-                    // A folder renamed or moved here gets a new change time; one the index
-                    // knows that is still here needs nothing, its own changes are listed.
                     let was_known = known.remove(&name);
                     if found.is_dir()
                         && !was_known
