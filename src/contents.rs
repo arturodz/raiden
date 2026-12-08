@@ -13,13 +13,14 @@ use raiden_core::files::{folder_label, icon_key};
 use tauri::{AppHandle, Emitter, State};
 
 use crate::files::Files;
-use crate::names::{Change, Index as NameIndex, real_home};
+use crate::names::{Change, Index as NameIndex, Since, changed_since, real_home};
 
 const REBUILD_AFTER: usize = 5000;
 const SHOWN: usize = 40;
 const DATALESS: u32 = 0x4000_0000;
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 const SUBTREES_AT_MOST_EVERY: Duration = Duration::from_secs(5 * 60);
+const REPLAY_AT_MOST: Duration = Duration::from_secs(60);
 const EVENT: &str = "contents";
 
 #[link(name = "IOKit", kind = "framework")]
@@ -96,10 +97,25 @@ fn readable_files(paths: Vec<String>) -> Vec<(String, u64)> {
         .collect()
 }
 
-fn build(names: &NameIndex, saved_to: &Path) -> std::io::Result<Contents<Mapped>> {
+fn since_file(saved_to: &Path) -> PathBuf {
+    saved_to.with_extension("since")
+}
+
+/// Where the FSEvents history stood when the saved index began reading files.
+fn read_since(saved_to: &Path) -> Option<Since> {
+    let text = std::fs::read_to_string(since_file(saved_to)).ok()?;
+    let (history, event) = text.trim_end().split_once('\n')?;
+    Some(Since {
+        history: history.to_owned(),
+        event: event.parse().ok()?,
+    })
+}
+
+fn build(names: &NameIndex, home: &str, saved_to: &Path) -> std::io::Result<Contents<Mapped>> {
     if let Some(folder) = saved_to.parent() {
         std::fs::create_dir_all(folder)?;
     }
+    let since = Since::now(home);
     let writing = saved_to.with_extension("writing");
     build_into(Shape::default(), &readable_files(names.files()), &writing)?;
     std::fs::set_permissions(
@@ -107,6 +123,14 @@ fn build(names: &NameIndex, saved_to: &Path) -> std::io::Result<Contents<Mapped>
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )?;
     std::fs::rename(&writing, saved_to)?;
+    // An older stamp left beside a newer index only replays more than needed, so a
+    // failed write here is safe; a missing one means a rebuild on the next launch.
+    if let Err(error) = std::fs::write(
+        since_file(saved_to),
+        format!("{}\n{}\n", since.history, since.event),
+    ) {
+        eprintln!("Raiden could not note when it read your files' text: {error}");
+    }
     open(saved_to)
 }
 
@@ -134,7 +158,17 @@ impl ContentIndex {
         if let Ok(contents) = open(saved_to) {
             self.replace(contents);
             self.set_phase(Phase::Ready);
-            stale = false;
+            // Without a stamp the saved index predates them: build it once more.
+            let since = read_since(saved_to);
+            stale = since.is_none();
+            // Read only the folders that changed since the build; when that history is
+            // gone, `reconciled` stays false and every file is looked at once.
+            if let Some(folders) =
+                since.and_then(|since| changed_since(&self.home, &since, REPLAY_AT_MOST))
+            {
+                waiting.extend(folders);
+                reconciled = true;
+            }
         }
         loop {
             let Ok(first) = wakes.recv() else {
@@ -188,7 +222,7 @@ impl ContentIndex {
             if had != Phase::Ready {
                 self.set_phase(Phase::Building);
             }
-            match build(names, saved_to) {
+            match build(names, &self.home, saved_to) {
                 Ok(contents) => {
                     self.replace(contents);
                     self.set_phase(Phase::Ready);
@@ -437,6 +471,7 @@ mod tests {
             return;
         }
         assert_eq!(found.len(), 1, "the first build never answered");
+        assert!(read_since(&base.join("state/contents.idx")).is_some());
         std::fs::write(home.join("Documents/later.md"), "a fresh forecast").unwrap();
         let started = std::time::Instant::now();
         let mut later = Vec::new();
