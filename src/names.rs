@@ -1272,6 +1272,9 @@ mod tests {
         let scratch = Scratch::new("since");
         scratch.file("Notes/old.md");
         let home = scratch.home();
+        // FSEvents numbers a change a moment after it happens; earlier ones may still
+        // land past a stamp taken at once, which only reads them again needlessly.
+        std::thread::sleep(Duration::from_secs(3));
         let since = Since::now(&home);
         scratch.file("Documents/new.md");
         let documents = PathBuf::from(format!("{home}/Documents"));
