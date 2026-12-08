@@ -84,7 +84,11 @@ pub enum Change {
 }
 
 #[derive(Default)]
-pub struct Index(RwLock<Option<Names>>, Mutex<Vec<Sender<Change>>>);
+pub struct Index(
+    RwLock<Option<Names>>,
+    Mutex<Vec<Sender<Change>>>,
+    std::sync::atomic::AtomicBool,
+);
 
 pub struct Lookup {
     pub hits: Vec<Hit>,
@@ -139,6 +143,16 @@ impl Index {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
+    }
+
+    pub fn caught_up(&self) -> bool {
+        self.ready() && self.2.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn catch_up(&self) {
+        if !self.2.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.tell(&Change::Ready);
+        }
     }
 
     pub fn files(&self) -> Vec<String> {
@@ -388,6 +402,9 @@ impl Watch {
             });
         }
         self.heard_at[root.at()] = heard_at;
+        if self.replaying == [false; 2] {
+            self.index.catch_up();
+        }
         if self.changed && self.saved_at.elapsed() >= SAVED_AT_MOST_EVERY {
             self.save();
         }
@@ -523,11 +540,17 @@ pub fn changed_since(home: &str, since: &Since, within: Duration) -> Option<Vec<
     );
     unsafe { (*replay).drive_stream = drive_stream };
     let home_runs = run(home_stream);
-    if !run(drive_stream) {
+    let drive_runs = run(drive_stream);
+    let drive_ok = drive_runs || !Path::new(&files::icloud_drive(&home)).exists();
+    if !drive_runs {
         unsafe { (*replay).done[Root::Drive.at()] = true };
     }
     let started = Instant::now();
-    while home_runs && unsafe { (*replay).done } != [true; 2] && started.elapsed() < within {
+    while home_runs
+        && drive_ok
+        && unsafe { (*replay).done } != [true; 2]
+        && started.elapsed() < within
+    {
         CFRunLoop::run_in_mode(
             unsafe { kCFRunLoopDefaultMode },
             Duration::from_millis(250),
@@ -537,7 +560,8 @@ pub fn changed_since(home: &str, since: &Since, within: Duration) -> Option<Vec<
     close(home_stream);
     close(drive_stream);
     let replay = unsafe { Box::from_raw(replay) };
-    (home_runs && replay.done == [true; 2]).then(|| replay.folders.into_iter().collect())
+    (home_runs && drive_ok && replay.done == [true; 2])
+        .then(|| replay.folders.into_iter().collect())
 }
 
 fn under(path: &str, folder: &str) -> bool {
@@ -636,7 +660,10 @@ fn follow(watch: Watch) {
     }
     if !run(drive_stream) {
         eprintln!("Raiden could not watch iCloud Drive, so Spotlight searches it.");
-        unsafe { (*watch).index.block(Path::new(&drive)) };
+        unsafe {
+            (*watch).index.block(Path::new(&drive));
+            (*watch).replaying[Root::Drive.at()] = false;
+        }
     }
     CFRunLoop::run_current();
 }
@@ -1247,9 +1274,11 @@ mod tests {
         let changes = watch.index.listen();
         watch.index.set(Some(Names::build(&home)));
         assert!(watch.index.ready());
+        assert!(!watch.index.caught_up());
         assert_eq!(watch.index.files().len(), 1);
         let documents = format!("{home}/Documents");
         watch.took_in(Root::Home, &[(documents.clone(), 0, 7)]);
+        assert!(watch.index.caught_up());
         watch.took_in(Root::Home, &[(documents.clone(), MUST_SCAN_SUBDIRS, 8)]);
         let heard: Vec<Change> = changes.try_iter().collect();
         assert_eq!(
@@ -1257,6 +1286,7 @@ mod tests {
             [
                 Change::Ready,
                 Change::Folder(PathBuf::from(&documents)),
+                Change::Ready,
                 Change::Lost(PathBuf::from(&documents)),
             ]
         );

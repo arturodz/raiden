@@ -196,7 +196,7 @@ impl ContentIndex {
                     waiting.push((folder, below));
                 }
             }
-            if !names.ready() || !plugged {
+            if !names.caught_up() || !plugged {
                 if !plugged && stale && self.phase() != Phase::Ready {
                     self.set_phase(Phase::Waiting);
                 }
@@ -393,7 +393,7 @@ pub fn start(names: &Arc<NameIndex>, home: &str, state: &Path) -> Arc<ContentInd
         screen: Mutex::new(None),
     });
     let changes = names.listen();
-    if names.ready() {
+    if names.caught_up() {
         let _ = wake.send(Wake::Names(Change::Ready));
     }
     let forwarded = std::thread::Builder::new()
